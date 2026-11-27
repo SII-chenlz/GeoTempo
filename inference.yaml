@@ -1,0 +1,21 @@
+checkpoint: checkpoints/full/best.pt
+data:
+  format: tensor
+  path: data/trajectories.pt
+output: checkpoints/full/samples_seed2026/trajectory.xyz
+
+sampling:
+  split: null  # null 生成指定轨迹，test 评价测试集
+  device: cuda
+  weights: auto
+  batch_size: 64
+  num_samples: 1
+  trajectory: 0
+  start_frame: 0
+  observed_frames: 1  # 从 start_frame 按 stride 读取的真值帧数
+  stride: null  # null 沿用训练配置，以原始帧间隔为单位
+  frames: 100  # 未来帧数，观测帧另计
+  steps: 20
+  method: midpoint
+  seed: 2026
+  cache: true

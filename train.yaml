@@ -1,0 +1,52 @@
+data:
+  format: tensor
+  path: data/trajectories.pt
+output: checkpoints/full
+
+network:
+  width: 128
+  condition_layers: 4
+  flow_layers: 5
+  flow_history_query: dynamic
+  heads: 8
+  radial_basis: 32
+  cutoff: 5.0  # 实际截断半径为 cutoff × length_scale
+  length_scale: 1.0  # Å
+  time_scale: 1.0  # 单位同 generation.time_unit
+  mass_scale: 1.0  # u
+  vector_norm: true
+
+generation:
+  history_frames: 10  # L，最多保留的完成帧数；默认训练片段为 L+1 帧
+  training_lag_range: [1, 100]  # 以原始轨迹的帧间隔为单位
+  train_samples_per_epoch: null
+  stride: 1
+  time_unit: ps
+
+flow:
+  centering: none
+  reference_scale: 0.1  # Å
+  history_translation_noise: 0.05
+  history_clean_probability: 0.25
+  local_distance_weight: 0.0
+  local_distance_min_time: 0.5
+  local_distance_cutoff: 5  # Å
+
+training:
+  epochs:
+  batch_size: 512
+  batch_by_system: false
+  validation_fraction: 0.1
+  validation_every_epochs: 1
+  learning_rate: 0.0001
+  device: cuda
+  dtype: float32
+  seed: 2026
+  ema_decay: 0.999
+  weight_decay: 0.01
+  grad_clip: 1.0
+  scheduler_patience: 15
+  scheduler_factor: 0.8
+  min_learning_rate: 0.000001
+  early_stopping_patience: 100
+  early_stopping_min_delta: 0.0

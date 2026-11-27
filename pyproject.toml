@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "molrelay"
+version = "0.3.0"
+description = "Equivariant causal flow matching for all-atom molecular trajectories"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.6",
+    "numpy>=1.26,<3",
+    "ase>=3.29,<4",
+    "scipy>=1.10,<2",
+    "PyYAML>=6,<7",
+    "mdtraj==1.11.0",
+    "tqdm>=4.66,<5",
+]
+
+[project.urls]
+Repository = "https://github.com/SII-chenlz/MolRelay"
+
+[project.scripts]
+molrelay = "molrelay.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
