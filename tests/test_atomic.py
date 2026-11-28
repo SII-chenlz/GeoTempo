@@ -5,6 +5,7 @@ import unittest
 from contextlib import redirect_stdout
 from dataclasses import asdict, replace
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -124,6 +125,60 @@ class AtomicTests(unittest.TestCase):
             expected = (torch.tensor([1., 2., current])/math.sqrt(2)).softmax(-1)
             torch.testing.assert_close(weights[0, 0, 0, :3], expected)
             self.assertEqual(float(weights[0, 0, 0, 3]), 0.)
+
+    def test_same_atom_flow_matches_dense_mask_for_training_and_sampling(self):
+        model = AtomicCausalFlow(replace(self.config, flow_history_query="same_atom")).double().eval()
+        # Keep the randomly initialized velocity field stable over 20 generated frames.
+        with torch.no_grad():
+            self.model.readout.vector_projection.weight.mul_(.05)
+        model.load_state_dict(self.model.state_dict())
+        clean, noisy = self.q[:, :3], self.q[:, 1:4]
+        clocks = self.q.new_tensor([[.1, .3, .7], [.2, .4, .8]])
+        molecule = (self.z, self.mass, self.mask, self.h)
+        atoms = clean.shape[2]
+        dense_run = self.model.flow_encoder._run
+
+        def masked_run(q, s, numbers, masses, mask, h, frames, allowed, *args, **kwargs):
+            frames = frames[0]
+            history = allowed.shape[-1]//atoms - len(frames)
+            key_frames = torch.cat((torch.arange(history, device=q.device), frames))
+            same_frame = frames[:, None] == key_frames
+            same_atom = torch.eye(atoms, dtype=torch.bool)
+            visible = same_frame[:, None, :, None] | same_atom[None, :, None, :]
+            allowed = allowed & visible.reshape(len(frames)*atoms, -1)
+            return dense_run(q, s, numbers, masses, mask, h, frames.expand(len(q), -1),
+                             allowed, *args, **kwargs)
+
+        def fields(flow):
+            cache = flow.encode_history(clean, *molecule)
+            return (flow.predict_prefixes_cached(noisy, clocks, cache),
+                    flow.predict_cached(noisy[:, -1], clocks[:, -1], cache))
+
+        batch = dict(q=self.q[:, :4], atomic_numbers=self.z, masses=self.mass, mask=self.mask, h=self.h)
+
+        def training_loss(flow):
+            return prefix_flow_loss(flow, batch, 3, self.flow, torch.Generator().manual_seed(26))[0]
+
+        def rollout(flow, observed):
+            initial = clean[:, :1] + .01*self.q.new_tensor(range(observed))[None, :, None, None]
+            return atomic_rollout(flow, initial, *molecule, 20, steps=20, history_frames=10,
+                                  generator=torch.Generator().manual_seed(40))["q"]
+
+        with patch.object(self.model.flow_encoder, "_run", side_effect=masked_run):
+            expected = fields(self.model)
+            expected_loss = training_loss(self.model)
+            expected_rollouts = [rollout(self.model, observed) for observed in (1, 10)]
+        actual = fields(model)
+        actual_loss = training_loss(model)
+        for observed, reference in zip(actual, expected):
+            torch.testing.assert_close(observed, reference, atol=1e-10, rtol=1e-10)
+        torch.testing.assert_close(actual_loss, expected_loss, atol=1e-10, rtol=1e-10)
+        for observed, reference in zip(
+                torch.autograd.grad(actual_loss, model.parameters()),
+                torch.autograd.grad(expected_loss, self.model.parameters())):
+            torch.testing.assert_close(observed, reference, atol=1e-10, rtol=1e-10)
+        for observed, reference in zip((1, 10), expected_rollouts):
+            torch.testing.assert_close(rollout(model, observed), reference, atol=1e-10, rtol=1e-10)
 
     def test_fourth_attention_term_and_gradient(self):
         spatial = self.model.flow_encoder.layers[0].spatial

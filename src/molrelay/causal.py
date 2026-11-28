@@ -22,6 +22,12 @@ def validate_stride(h, t):
         raise ValueError("physical stride must be finite and positive")
     return h
 
+def _masked_softmax(scores, allowed):
+    weights = scores.masked_fill(~allowed, -torch.finfo(scores.dtype).max).softmax(-1)
+    weights = weights*allowed
+    return weights / weights.sum(-1, keepdim=True).clamp_min(1e-12)
+
+
 def attend(q, k, v, allowed, bias=None, *, history_query=None, history_tokens=0):
     keys = k.transpose(-1, -2)
     if history_query is None:
@@ -33,11 +39,33 @@ def attend(q, k, v, allowed, bias=None, *, history_query=None, history_tokens=0)
     scores = scores / math.sqrt(q.shape[-1])
     if bias is not None:
         scores = scores + bias
-    allowed = allowed[:, None]
-    weights = scores.masked_fill(~allowed, -torch.finfo(scores.dtype).max).softmax(-1)
-    weights = weights*allowed
-    weights = weights / weights.sum(-1, keepdim=True).clamp_min(1e-12)
+    weights = _masked_softmax(scores, allowed[:, None])
     return weights @ v, weights
+
+
+def attend_same_atom(q, k, scalar, vector, cache, atom_mask, history_allowed):
+    """Skip cross-atom history pairs and normalize current and history scores together."""
+    atoms = atom_mask.shape[1]
+    history_key, history_scalar, history_vector = cache
+    q = q.unflatten(-2, (-1, atoms))
+    k = k.unflatten(-2, (-1, atoms))
+    # Space batches by target frame, while time batches by atom.
+    space_scores = q @ k.transpose(-1, -2)
+    history_key = history_key.unflatten(-2, (-1, atoms)).transpose(-3, -2)
+    time_scores = (q.transpose(-3, -2) @ history_key.transpose(-1, -2)).transpose(-3, -2)
+    scores = torch.cat((time_scores, space_scores), dim=-1) / math.sqrt(q.shape[-1])
+
+    space_mask = atom_mask[:, None, :, None] & atom_mask[:, None, None, :]
+    time_mask = atom_mask[:, None, :, None] & history_allowed[None, :, None, :]
+    allowed = torch.cat((time_mask, space_mask.expand(-1, q.shape[2], -1, -1)), dim=-1)
+    time_weights, space_weights = _masked_softmax(scores, allowed[:, None]).split(
+        (history_key.shape[-2], atoms), dim=-1)
+
+    current_values = torch.cat((scalar, vector), dim=-1).unflatten(-2, (-1, atoms))
+    history_values = torch.cat((history_scalar, history_vector), dim=-1).unflatten(-2, (-1, atoms))
+    history_result = (time_weights.transpose(-3, -2) @ history_values.transpose(-3, -2)).transpose(-3, -2)
+    result = (history_result + space_weights @ current_values).flatten(2, 3)
+    return result.split((scalar.size(-1), vector.size(-1)), dim=-1)
 
 
 def attend_values(q, k, scalar, vector, allowed):

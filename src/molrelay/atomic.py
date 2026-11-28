@@ -8,7 +8,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from ._vendor.cartesian import MBI
-from .causal import attend, attend_values, rotate_pairs, validate_stride
+from .causal import attend, attend_same_atom, attend_values, rotate_pairs, validate_stride
 from .features import PairInteraction
 from .model import EquivariantReadout
 from .atomic_flow import center_coordinates
@@ -35,8 +35,8 @@ class AtomicConfig:
     def __post_init__(self):
         if self.edge_coupling != "independent_orthogonal":
             raise ValueError("edge coupling must be independent_orthogonal; earlier weights require their original code")
-        if self.flow_history_query not in ("dynamic", "fixed"):
-            raise ValueError("flow_history_query must be dynamic or fixed")
+        if self.flow_history_query not in ("dynamic", "fixed", "same_atom"):
+            raise ValueError("flow_history_query must be dynamic, fixed or same_atom")
         if any(type(x) is not int or x < 1 for x in
                (self.width, self.condition_layers, self.flow_layers, self.heads, self.radial_basis)):
             raise ValueError("network dimensions must be positive integers")
@@ -86,15 +86,19 @@ class AtomicLayer(nn.Module):
         q, k, value = self.qkv(normalized).reshape(b, f*n, 3, self.config.heads, d//self.config.heads).permute(2, 0, 3, 1, 4).unbind(0)
         q, k = rotate_pairs(q, frame), rotate_pairs(k, frame)
         vector_value = self.vector_value(vector).reshape(b, f*n, 3, self.config.heads, d//self.config.heads).permute(0, 3, 1, 2, 4).flatten(-2)
-        if cache is not None:
-            k, value, vector_value = [torch.cat((old, new), -2) for old, new in zip(cache, (k, value, vector_value))]
-        history_tokens = 0 if cache is None else cache[0].shape[-2]
-        if self.config.flow_history_query == "dynamic" and q.is_cuda and q.dtype == torch.float32:
-            scalar_update, vector_update = attend_values(q, k, value, vector_value, allowed)
+        if self.config.flow_history_query == "same_atom" and cache is not None:
+            scalar_update, vector_update = attend_same_atom(q, k, value, vector_value, cache, mask[:, 0], allowed)
         else:
-            scalar_update, weights = attend(q, k, value, allowed, history_query=history_query,
-                                            history_tokens=history_tokens)
-            vector_update = weights @ vector_value
+            if cache is not None:
+                k, value, vector_value = [torch.cat((old, new), -2)
+                                          for old, new in zip(cache, (k, value, vector_value))]
+            history_tokens = 0 if cache is None else cache[0].shape[-2]
+            if self.config.flow_history_query != "fixed" and q.is_cuda and q.dtype == torch.float32:
+                scalar_update, vector_update = attend_values(q, k, value, vector_value, allowed)
+            else:
+                scalar_update, weights = attend(q, k, value, allowed, history_query=history_query,
+                                                history_tokens=history_tokens)
+                vector_update = weights @ vector_value
         vector_update = vector_update.reshape(b, self.config.heads, f*n, 3, d//self.config.heads).permute(0, 2, 3, 1, 4).flatten(-2)
         scalar = scalar+self.scalar_out(scalar_update.transpose(1, 2).flatten(-2))
         vector = vector+self.vector_out(vector_update)
@@ -260,10 +264,14 @@ class AtomicCausalFlow(nn.Module):
 
     def _predict_targets(self, q, s, cache, frames, queries):
         clean_frames = torch.arange(cache.frames, device=q.device)
-        # Noisy keys are private to their target, including all atoms in that frame.
-        frame_allowed = torch.cat((clean_frames[None, :] < frames[:, None],
-                                   frames[None, :] == frames[:, None]), dim=1)
-        allowed = self._atom_attention_mask(frame_allowed, cache.mask)
+        history_allowed = clean_frames[None, :] < frames[:, None]
+        if self.config.flow_history_query == "same_atom":
+            # The compact path computes current keys within each target frame.
+            allowed = history_allowed
+        else:
+            # Noisy keys are private to their target, including all atoms in that frame.
+            frame_allowed = torch.cat((history_allowed, frames[None, :] == frames[:, None]), dim=1)
+            allowed = self._atom_attention_mask(frame_allowed, cache.mask)
         scalar, vector, _ = self.flow_encoder._run(
             self._center(q, cache.mask), s, cache.numbers, cache.masses, cache.mask, cache.h,
             frames.expand(len(q), -1), allowed, cache.anchor, cache.cell, cache.pbc, cache.kv,

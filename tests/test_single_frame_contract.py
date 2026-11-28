@@ -128,23 +128,25 @@ class SingleFrameContractTests(unittest.TestCase):
             for name, value in experiment.model.state_dict().items():
                 torch.testing.assert_close(loaded.state_dict()[name], value, atol=0, rtol=0)
 
-    def test_fixed_history_query_is_restored_from_training_recipe(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            trajectories((12, 12), splits=[0, 1]).save(root/'data.pt')
-            path = root/'train.yaml'
-            path.write_text(yaml.safe_dump(dict(data='data.pt', network=dict(width=8,
-                condition_layers=1, flow_layers=1, heads=2, radial_basis=4,
-                flow_history_query='fixed'), generation=dict(history_frames=10))))
-            config = read_config(path)
-            recipe = {key: config[key] for key in ('network', 'generation')}
-            experiment = Experiment(config['data'], Settings(), recipe)
-            checkpoint = root/'best.pt'
-            torch.save(dict(runtime_version=1, model=experiment.model.state_dict(),
-                            recipe=experiment.recipe()), checkpoint)
-            loaded, _, generation = load_model(checkpoint)
-            self.assertEqual(loaded.config.flow_history_query, 'fixed')
-            self.assertEqual(generation['history_frames'], 10)
+    def test_flow_history_query_is_restored_from_training_recipe(self):
+        for mode in ('dynamic', 'fixed', 'same_atom'):
+            with self.subTest(mode=mode):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    trajectories((12, 12), splits=[0, 1]).save(root/'data.pt')
+                    path = root/'train.yaml'
+                    path.write_text(yaml.safe_dump(dict(data='data.pt', network=dict(width=8,
+                        condition_layers=1, flow_layers=1, heads=2, radial_basis=4,
+                        flow_history_query=mode), generation=dict(history_frames=10))))
+                    config = read_config(path)
+                    recipe = {key: config[key] for key in ('network', 'generation')}
+                    experiment = Experiment(config['data'], Settings(), recipe)
+                    checkpoint = root/'best.pt'
+                    torch.save(dict(runtime_version=1, model=experiment.model.state_dict(),
+                                    recipe=experiment.recipe()), checkpoint)
+                    loaded, _, generation = load_model(checkpoint)
+                    self.assertEqual(loaded.config.flow_history_query, mode)
+                    self.assertEqual(generation['history_frames'], 10)
 
     def test_sampling_configuration_has_no_multiframe_controls(self):
         with tempfile.TemporaryDirectory() as directory:
