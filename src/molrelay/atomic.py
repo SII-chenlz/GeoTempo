@@ -7,6 +7,8 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from ._local_flow import GroupedFlowAttention
+from ._local_history import GroupedHistoryAttention
 from ._vendor.cartesian import MBI
 from .causal import attend, attend_same_atom, attend_values, rotate_pairs, validate_stride
 from .features import PairInteraction
@@ -31,12 +33,15 @@ class AtomicConfig:
     vector_norm: bool = True
     edge_coupling: str = "independent_orthogonal"
     flow_history_query: str = "dynamic"
+    local_attention: bool = False
 
     def __post_init__(self):
         if self.edge_coupling != "independent_orthogonal":
             raise ValueError("edge coupling must be independent_orthogonal; earlier weights require their original code")
         if self.flow_history_query not in ("dynamic", "fixed", "same_atom"):
             raise ValueError("flow_history_query must be dynamic, fixed or same_atom")
+        if type(self.local_attention) is not bool:
+            raise ValueError("local_attention must be a boolean")
         if any(type(x) is not int or x < 1 for x in
                (self.width, self.condition_layers, self.flow_layers, self.heads, self.radial_basis)):
             raise ValueError("network dimensions must be positive integers")
@@ -71,7 +76,7 @@ class AtomicLayer(nn.Module):
         return rotate_pairs(query.unflatten(-1, (heads, width//heads)).transpose(1, 2), frame)
 
     def forward(self, scalar, vector, edges, geometry, mask, condition, frame, allowed, cache=None,
-                update_edge=True, *, history_query=None):
+                update_edge=True, *, history_query=None, history_attention=None, flow_attention=None):
         b, f, n, d = scalar.shape
         spatial_inputs = (scalar.flatten(0, 2), vector.flatten(0, 2), geometry.edge_index,
                           geometry.distances, edges, geometry.directions)
@@ -86,7 +91,11 @@ class AtomicLayer(nn.Module):
         q, k, value = self.qkv(normalized).reshape(b, f*n, 3, self.config.heads, d//self.config.heads).permute(2, 0, 3, 1, 4).unbind(0)
         q, k = rotate_pairs(q, frame), rotate_pairs(k, frame)
         vector_value = self.vector_value(vector).reshape(b, f*n, 3, self.config.heads, d//self.config.heads).permute(0, 3, 1, 2, 4).flatten(-2)
-        if self.config.flow_history_query == "same_atom" and cache is not None:
+        if history_attention is not None:
+            scalar_update, vector_update = history_attention(q, k, value, vector_value)
+        elif flow_attention is not None:
+            scalar_update, vector_update = flow_attention(q, k, value, vector_value, cache, history_query)
+        elif self.config.flow_history_query == "same_atom" and cache is not None:
             scalar_update, vector_update = attend_same_atom(q, k, value, vector_value, cache, mask[:, 0], allowed)
         else:
             if cache is not None:
@@ -131,7 +140,7 @@ class AtomicStack(nn.Module):
         self.scalar_input = nn.Sequential(nn.Linear(2, c.width), nn.SiLU(), nn.Linear(c.width, c.width))
         self.vector_input = nn.Linear(2, c.width, bias=False)
         self.clock = nn.Sequential(nn.Linear(len(CLOCK_FEATURES), c.width), nn.SiLU(), nn.Linear(c.width, c.width))
-        self.pairs = PairInteraction(c.width, c.radial_basis, c.cutoff)
+        self.pairs = PairInteraction(c.width, c.radial_basis, c.cutoff, sparse=c.local_attention)
         self.layers = nn.ModuleList(AtomicLayer(c, i, depth, activation_checkpointing=activation_checkpointing)
                                     for i in range(depth))
 
@@ -180,6 +189,15 @@ class AtomicStack(nn.Module):
         flat_cell = None if cell is None else cell[:, None].expand(-1, f, -1, -1).reshape(b*f, 3, 3)/self.config.length_scale
         flat_pbc = None if pbc is None else pbc[:, None].expand(-1, f, -1).reshape(b*f, 3)
         geometry, edges, pair_vectors = self.pairs(q.flatten(0, 1), flat_cell, flat_pbc, valid.flatten(0, 1))
+        history_attention = flow_attention = None
+        if self.config.local_attention:
+            if caches is None:
+                history_attention = GroupedHistoryAttention(geometry.edge_index, allowed, b, n,
+                                                            width=self.config.width, element_size=q.element_size())
+            else:
+                flow_attention = GroupedFlowAttention(geometry.edge_index, allowed, mask,
+                                                      width=self.config.width, heads=self.config.heads,
+                                                      element_size=q.element_size())
         if anchor_reference is None:
             anchor_reference = self._anchor_reference(anchor, mask, geometry, f, cell, pbc)
         reference = anchor_reference[:, None].expand_as(relative)
@@ -189,7 +207,8 @@ class AtomicStack(nn.Module):
             scalar, vector, edges = layer(
                 scalar, vector, edges, geometry, valid, condition, frame, allowed,
                 None if caches is None else caches[i], i < len(self.layers)-1,
-                history_query=None if history_queries is None else history_queries[i])
+                history_query=None if history_queries is None else history_queries[i],
+                history_attention=history_attention, flow_attention=flow_attention)
         return scalar, vector, anchor_reference
 
 
@@ -249,7 +268,8 @@ class AtomicCausalFlow(nn.Module):
         h = validate_stride(h, q)
         frames = torch.arange(f, device=q.device)
         indices = frames.expand(b, f)
-        allowed = self._atom_attention_mask(frames[:, None] >= frames[None, :], mask)
+        visible_frames = frames[:, None] >= frames[None, :]
+        allowed = visible_frames if self.config.local_attention else self._atom_attention_mask(visible_frames, mask)
         scalar, vector, reference = self.condition_encoder._run(
             q, q.new_ones(b, f), numbers, masses, mask, h, indices, allowed, anchor, cell, pbc)
         kv = [projection(scalar, vector, indices) for projection in self.history_projections]
@@ -265,8 +285,8 @@ class AtomicCausalFlow(nn.Module):
     def _predict_targets(self, q, s, cache, frames, queries):
         clean_frames = torch.arange(cache.frames, device=q.device)
         history_allowed = clean_frames[None, :] < frames[:, None]
-        if self.config.flow_history_query == "same_atom":
-            # The compact path computes current keys within each target frame.
+        if self.config.local_attention or self.config.flow_history_query == "same_atom":
+            # Both paths compute current keys within each target frame.
             allowed = history_allowed
         else:
             # Noisy keys are private to their target, including all atoms in that frame.

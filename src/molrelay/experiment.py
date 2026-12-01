@@ -9,6 +9,14 @@ from .atomic_data import AtomicTrajectories, RollingAtomicWindows
 from ._training.rollout_validation import RolloutValidation
 
 
+def _network_recipe(config):
+    network = asdict(config)
+    if not config.local_attention:
+        # Preserve the legacy recipe, including the strict resume comparison.
+        del network["local_attention"]
+    return network
+
+
 def default_recipe(time_unit="ps", *, generation=None):
     gen = dict(representation="atomic_positions", history_frames=8, stride=1, time_unit=time_unit)
     gen.update(generation or {})
@@ -16,7 +24,7 @@ def default_recipe(time_unit="ps", *, generation=None):
     if type(history) is not int or history < 1:
         raise ValueError("history_frames must be a positive integer")
     gen.setdefault("window_frames", history + 1)
-    return dict(network=asdict(AtomicConfig()), flow=asdict(AtomicFlowConfig()), generation=gen)
+    return dict(network=_network_recipe(AtomicConfig()), flow=asdict(AtomicFlowConfig()), generation=gen)
 
 
 def training_window_frames(generation):
@@ -79,7 +87,7 @@ class Experiment:
             self.loss_component_names = ('fm_loss', 'local_distance_loss', 'weighted_local_distance_loss', 'total_loss')
 
     def recipe(self):
-        return dict(network=asdict(self.network), flow=asdict(self.flow), generation=self.generation)
+        return dict(network=_network_recipe(self.network), flow=asdict(self.flow), generation=self.generation)
 
     def dataset_counts(self):
         splits = self.data.values['splits']

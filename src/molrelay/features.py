@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from ._vendor.cartesian import CosineCutoff
+from .local_geometry import target_radius_pairs
 from .periodic import orthorhombic_periodic_edges, periodic_edges, periodic_geometry, shared_orthorhombic_box
 
 
@@ -48,6 +49,22 @@ def relative_pairs(positions, mask=None, *, cutoff=None):
     return _geometry(edges, flat[edges[0]] - flat[edges[1]])
 
 
+def _sparse_relative_pairs(positions, mask, cutoff):
+    # Radius supervision uses cKDTree for unique pairs. The graph also needs reverse and self edges.
+    if mask is None:
+        mask = positions.new_ones(positions.shape[:2], dtype=torch.bool)
+    frame, _, first, second = target_radius_pairs(positions[:, None], mask, cutoff).unbind(-1)
+    offset = frame * positions.size(1)
+    first, second = first + offset, second + offset
+    self_edges = mask.flatten().nonzero(as_tuple=True)[0]
+    receive = torch.cat((first, second, self_edges))
+    send = torch.cat((second, first, self_edges))
+    flat = positions.flatten(0, 1)
+    # A self displacement is identically zero, including its coordinate gradient.
+    relative = (flat[receive] - flat[send]).masked_fill((receive == send)[:, None], 0)
+    return _geometry(torch.stack((receive, send)), relative)
+
+
 def _periodic_pairs(positions, mask, cell, flags, cutoff):
     edges, vectors = [], []
     n = positions.shape[1]
@@ -70,8 +87,9 @@ def _geometry(edges, relative):
 class PairInteraction(nn.Module):
     """Invariant radial edges and equivariant direction aggregation."""
 
-    def __init__(self, width, radial_basis, cutoff):
+    def __init__(self, width, radial_basis, cutoff, *, sparse=False):
         super().__init__()
+        self.sparse = sparse
         self.radial = ExpNormRBF(radial_basis, cutoff)
         self.cutoff = CosineCutoff(cutoff)
         self.edge_mlp = nn.Sequential(nn.Linear(radial_basis, width), nn.SiLU(), nn.Linear(width, width))
@@ -79,7 +97,7 @@ class PairInteraction(nn.Module):
 
     def forward(self, positions, cell=None, pbc=None, mask=None):
         if cell is not None and cell.ndim == 3:
-            if positions.is_cuda and positions.size(1) <= 1024:
+            if not self.sparse and positions.is_cuda and positions.size(1) <= 1024:
                 box = shared_orthorhombic_box(cell, pbc, self.cutoff.cutoff)
                 if box is not None:
                     edges, shifts = orthorhombic_periodic_edges(positions, mask, *box, self.cutoff.cutoff)
@@ -95,7 +113,8 @@ class PairInteraction(nn.Module):
             return geometry, torch.cat([value[1] for value in results]), torch.cat([value[2] for value in results])
         lattice, flags = periodic_geometry(cell, pbc, positions)
         if lattice is None:
-            geometry = relative_pairs(positions, mask, cutoff=self.cutoff.cutoff)
+            pairs = _sparse_relative_pairs if self.sparse else relative_pairs
+            geometry = pairs(positions, mask, cutoff=self.cutoff.cutoff)
         else:
             geometry = _periodic_pairs(positions, mask, lattice, flags, self.cutoff.cutoff)
         return self._features(positions, mask, geometry, periodic=lattice is not None)
