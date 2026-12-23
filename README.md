@@ -72,6 +72,10 @@ Rollout validation starts at the first frame of each validation trajectory and u
 
 `validation_fraction` and `validation_every_epochs` control single-step validation. Learning-rate scheduling and early stopping use the single-step EMA validation loss. Set `early_stopping_patience: null` to disable early stopping. Resuming a run preserves the checkpoint selection settings.
 
+### Factorized history ablation
+
+For the joint encoder with same-atom Flow retrieval, use `network.flow_history_query: same_atom`. Set it to `factorized` when training the ablation. Each history layer first mixes values across atoms within a frame, then applies causal attention along each atom’s history. Both stages share projected queries and keys. The Flow retrieval and parameter count stay the same. Inference reads the variant from the checkpoint.
+
 ## Inference
 
 Set the checkpoint, input data, and output path in `inference.yaml`.
@@ -88,3 +92,9 @@ python inference.py --config inference.yaml
 ```
 
 Start from a single frame or continue an existing trajectory for the requested number of frames.
+
+### Optional CUDA graph for small molecules
+
+Set `sampling.cuda_graph: true` in a copy of the inference YAML to replay the cached Flow forward pass. This option defaults to `false` and does not change training or checkpoint contents. It requires FP32 CUDA, `sampling.cache: true`, and a `same_atom` checkpoint with local attention disabled. Use it for nonperiodic batches with at most 32 atoms per sample.
+
+Each rollout uses the ordinary path until the history window fills. The first three Flow evaluations with a full window warm up a CUDA stream. Subsequent evaluations replay one graph with updated coordinates, solver time and history. The graph considers all valid within-sample pairs and recomputes their cutoff weights at every solver stage. This can increase memory use. Floating-point reduction order can change, so leave the option off for reproducing earlier runs.

@@ -137,7 +137,7 @@ def read_sample_config(path):
             raise ValueError(f"sampling configuration requires {key}")
     settings = dict(frames=100, steps=20, method='midpoint', device="cpu", seed=2026, weights="auto", cache=True,
                     batch_size=32, num_samples=1, start_frame=0, observed_frames=1,
-                    trajectory=0, stride=None, split=None)
+                    trajectory=0, stride=None, split=None, cuda_graph=False)
     supplied = values.pop("sampling", {})
     if not isinstance(supplied, dict):
         raise ValueError("sampling must be a mapping")
@@ -161,5 +161,9 @@ def read_sample_config(path):
         raise ValueError("device must be a nonempty string")
     if type(settings["cache"]) is not bool:
         raise ValueError("cache must be a boolean")
+    if type(settings["cuda_graph"]) is not bool:
+        raise ValueError("cuda_graph must be a boolean")
+    if settings["cuda_graph"] and not settings["cache"]:
+        raise ValueError("cuda_graph requires cache")
     settings["no_cache"] = not settings.pop("cache")
     return dict(values, **settings)

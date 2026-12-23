@@ -7,6 +7,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from ._factorized_history import FactorizedHistoryAttention
 from ._local_flow import GroupedFlowAttention
 from ._local_history import GroupedHistoryAttention
 from ._vendor.cartesian import MBI
@@ -32,14 +33,15 @@ class AtomicConfig:
     mass_scale: float = 1.0
     vector_norm: bool = True
     edge_coupling: str = "independent_orthogonal"
+    # The factorized ablation changes history encoding and keeps same-atom flow attention.
     flow_history_query: str = "dynamic"
     local_attention: bool = False
 
     def __post_init__(self):
         if self.edge_coupling != "independent_orthogonal":
             raise ValueError("edge coupling must be independent_orthogonal; earlier weights require their original code")
-        if self.flow_history_query not in ("dynamic", "fixed", "same_atom"):
-            raise ValueError("flow_history_query must be dynamic, fixed or same_atom")
+        if self.flow_history_query not in ("dynamic", "fixed", "same_atom", "factorized"):
+            raise ValueError("flow_history_query must be dynamic, fixed, same_atom or factorized")
         if type(self.local_attention) is not bool:
             raise ValueError("local_attention must be a boolean")
         if any(type(x) is not int or x < 1 for x in
@@ -95,7 +97,7 @@ class AtomicLayer(nn.Module):
             scalar_update, vector_update = history_attention(q, k, value, vector_value)
         elif flow_attention is not None:
             scalar_update, vector_update = flow_attention(q, k, value, vector_value, cache, history_query)
-        elif self.config.flow_history_query == "same_atom" and cache is not None:
+        elif cache is not None and self.config.flow_history_query in ("same_atom", "factorized"):
             scalar_update, vector_update = attend_same_atom(q, k, value, vector_value, cache, mask[:, 0], allowed)
         else:
             if cache is not None:
@@ -169,7 +171,7 @@ class AtomicStack(nn.Module):
         return torch.where(periodic[:, None, None], local, molecular)
 
     def _run(self, q, s, numbers, masses, mask, h, indices, allowed, anchor, cell=None, pbc=None,
-             caches=None, history_queries=None, anchor_reference=None):
+             caches=None, history_queries=None, anchor_reference=None, candidate_edges=None):
         b, f, n = q.shape[:3]
         q, anchor = q/self.config.length_scale, anchor/self.config.length_scale
         valid = mask[:, None].expand(b, f, n)
@@ -188,16 +190,24 @@ class AtomicStack(nn.Module):
         frame = indices[:, :, None].expand(-1, -1, n).flatten(1).to(q.dtype)
         flat_cell = None if cell is None else cell[:, None].expand(-1, f, -1, -1).reshape(b*f, 3, 3)/self.config.length_scale
         flat_pbc = None if pbc is None else pbc[:, None].expand(-1, f, -1).reshape(b*f, 3)
-        geometry, edges, pair_vectors = self.pairs(q.flatten(0, 1), flat_cell, flat_pbc, valid.flatten(0, 1))
+        if candidate_edges is None:
+            geometry, edges, pair_vectors = self.pairs(q.flatten(0, 1), flat_cell, flat_pbc, valid.flatten(0, 1))
+        else:
+            geometry, edges, pair_vectors = self.pairs.from_candidates(
+                q.flatten(0, 1), valid.flatten(0, 1), candidate_edges)
         history_attention = flow_attention = None
+        factorized_history = caches is None and self.config.flow_history_query == "factorized"
         if self.config.local_attention:
             if caches is None:
-                history_attention = GroupedHistoryAttention(geometry.edge_index, allowed, b, n,
+                spatial_frames = torch.eye(f, device=q.device, dtype=torch.bool) if factorized_history else allowed
+                history_attention = GroupedHistoryAttention(geometry.edge_index, spatial_frames, b, n,
                                                             width=self.config.width, element_size=q.element_size())
             else:
                 flow_attention = GroupedFlowAttention(geometry.edge_index, allowed, mask,
                                                       width=self.config.width, heads=self.config.heads,
                                                       element_size=q.element_size())
+        if factorized_history:
+            history_attention = FactorizedHistoryAttention(valid, allowed, frame_attention=history_attention)
         if anchor_reference is None:
             anchor_reference = self._anchor_reference(anchor, mask, geometry, f, cell, pbc)
         reference = anchor_reference[:, None].expand_as(relative)
@@ -269,7 +279,8 @@ class AtomicCausalFlow(nn.Module):
         frames = torch.arange(f, device=q.device)
         indices = frames.expand(b, f)
         visible_frames = frames[:, None] >= frames[None, :]
-        allowed = visible_frames if self.config.local_attention else self._atom_attention_mask(visible_frames, mask)
+        use_frame_mask = self.config.local_attention or self.config.flow_history_query == "factorized"
+        allowed = visible_frames if use_frame_mask else self._atom_attention_mask(visible_frames, mask)
         scalar, vector, reference = self.condition_encoder._run(
             q, q.new_ones(b, f), numbers, masses, mask, h, indices, allowed, anchor, cell, pbc)
         kv = [projection(scalar, vector, indices) for projection in self.history_projections]
@@ -282,10 +293,10 @@ class AtomicCausalFlow(nn.Module):
             last_queries = [query[:, :, -n:] for query in prefix_queries]
         return AtomicCache(kv, anchor, reference, mask, numbers, masses, h, f, cell, pbc, prefix_queries, last_queries)
 
-    def _predict_targets(self, q, s, cache, frames, queries):
+    def _predict_targets(self, q, s, cache, frames, queries, *, candidate_edges=None):
         clean_frames = torch.arange(cache.frames, device=q.device)
         history_allowed = clean_frames[None, :] < frames[:, None]
-        if self.config.local_attention or self.config.flow_history_query == "same_atom":
+        if self.config.local_attention or self.config.flow_history_query in ("same_atom", "factorized"):
             # Both paths compute current keys within each target frame.
             allowed = history_allowed
         else:
@@ -295,7 +306,7 @@ class AtomicCausalFlow(nn.Module):
         scalar, vector, _ = self.flow_encoder._run(
             self._center(q, cache.mask), s, cache.numbers, cache.masses, cache.mask, cache.h,
             frames.expand(len(q), -1), allowed, cache.anchor, cache.cell, cache.pbc, cache.kv,
-            history_queries=queries, anchor_reference=cache.anchor_reference)
+            history_queries=queries, anchor_reference=cache.anchor_reference, candidate_edges=candidate_edges)
         return self._field(scalar, vector, cache.mask)
 
     def predict_prefixes_cached(self, noisy, clocks, cache):
@@ -309,7 +320,7 @@ class AtomicCausalFlow(nn.Module):
         frames = torch.arange(1, cache.frames + 1, device=noisy.device)
         return self._predict_targets(noisy, clocks, cache, frames, cache.prefix_queries)
 
-    def predict_cached(self, q, s, cache):
+    def predict_cached(self, q, s, cache, *, candidate_edges=None):
         """Predict the next frame using all completed frames in the cache."""
         b, n = cache.mask.shape
         if q.shape != (b, n, 3):
@@ -318,7 +329,8 @@ class AtomicCausalFlow(nn.Module):
         if s.ndim == 1:
             s = s[:, None]
         frames = torch.full((1,), cache.frames, device=q.device, dtype=torch.long)
-        return self._predict_targets(q[:, None], s.expand(b, 1), cache, frames, cache.last_queries)[:, 0]
+        return self._predict_targets(q[:, None], s.expand(b, 1), cache, frames, cache.last_queries,
+                                     candidate_edges=candidate_edges)[:, 0]
 
     def forward(self, q_s, s, q_history, atomic_numbers, masses, h, mask=None, *, cell=None, pbc=None):
         b, n = q_s.shape[:2]

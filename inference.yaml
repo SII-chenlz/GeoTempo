@@ -19,3 +19,4 @@ sampling:
   method: midpoint
   seed: 2026
   cache: true
+  cuda_graph: false

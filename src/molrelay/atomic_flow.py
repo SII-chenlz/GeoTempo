@@ -161,7 +161,7 @@ def prefix_flow_loss(model, batch, history_frames, config=None, generator=None, 
 @torch.no_grad()
 def atomic_rollout(model, history, atomic_numbers, masses, mask, h, frames, *, config=None, steps=16,
                    method="midpoint", history_frames=8, cell=None, pbc=None, generator=None,
-                   use_cache=True, on_progress=None, coordinate_dim=None):
+                   use_cache=True, on_progress=None, coordinate_dim=None, cuda_graph=False):
     """Integrate each target against its unperturbed window of completed frames."""
     if model.training:
         raise ValueError("set model.eval() before sampling")
@@ -185,6 +185,10 @@ def atomic_rollout(model, history, atomic_numbers, masses, mask, h, frames, *, c
         if cell is not None or pbc is not None:
             raise ValueError("planar flow does not use a periodic cell")
         history = _in_plane(history)
+    graph = None
+    if cuda_graph:
+        from ._flow_graph import FlowGraph
+        graph = FlowGraph(model, history, mask, history_frames, use_cache, cell, pbc)
     committed = center_coordinates(history, mask) if centered else history
     legacy = config.noise_protocol == "legacy_serial"
     initial = committed[:, 0] if legacy else committed[:, -1]
@@ -208,8 +212,13 @@ def atomic_rollout(model, history, atomic_numbers, masses, mask, h, frames, *, c
         if cache is None or not use_cache:
             cache = model.encode_history(committed, atomic_numbers, masses, mask, h, cell, pbc)
             encodes += 1
+            if graph is not None:
+                cache = graph.bind(cache)
         clocks = q.new_full((len(q),), time)
-        velocity = model.predict_cached(q, clocks, cache)
+        if graph is not None and cache.frames == history_frames:
+            velocity = graph.replay(q, clocks)
+        else:
+            velocity = model.predict_cached(q, clocks, cache)
         if planar:
             velocity = _in_plane(velocity)
         if centered:

@@ -95,6 +95,17 @@ class PairInteraction(nn.Module):
         self.edge_mlp = nn.Sequential(nn.Linear(radial_basis, width), nn.SiLU(), nn.Linear(width, width))
         self.vector_gates = nn.Linear(width, width)
 
+    def from_candidates(self, positions, mask, edge_index):
+        """Recompute nonperiodic geometry on a fixed superset of valid pairs.
+
+        Both the initial vectors and every MBI message are cutoff-gated.
+        The nonperiodic normalization depends on valid atoms, not edge count.
+        """
+        flat = positions.flatten(0, 1)
+        i, j = edge_index
+        geometry = _geometry(edge_index, flat[i] - flat[j])
+        return self._features(positions, mask, geometry, periodic=False)
+
     def forward(self, positions, cell=None, pbc=None, mask=None):
         if cell is not None and cell.ndim == 3:
             if not self.sparse and positions.is_cuda and positions.size(1) <= 1024:

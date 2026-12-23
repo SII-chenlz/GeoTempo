@@ -83,7 +83,7 @@ def generate(config_path):
                         reported_extrapolation = True
                 result = atomic_rollout(model, batch['q'], batch['atomic_numbers'], batch['masses'], batch['mask'],
                     batch['h'], args.frames, config=flow, steps=args.steps, method=args.method,
-                    history_frames=history_frames,
+                    history_frames=history_frames, cuda_graph=args.cuda_graph,
                     cell=batch.get('cell'), pbc=batch.get('pbc'), generator=generator, use_cache=not args.no_cache,
                     on_progress=lambda frames: progress.update(frames*len(items)), coordinate_dim=coordinate_dim)
                 generated = result['q'].cpu()
